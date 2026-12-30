@@ -1,4 +1,4 @@
-name: Pale Moon Release
+name: Lemonade Release
 
 on:
   workflow_dispatch:
@@ -8,50 +8,80 @@ on:
 jobs:
   check-and-release:
     runs-on: ubuntu-latest
-    container: ghcr.io/pkgforge-dev/archlinux:latest
+    container:
+      image: ghcr.io/pkgforge-dev/archlinux:latest
+      # bubblewrap (used by flatpak-builder for the fallback build) needs
+      # namespace privileges inside the container.
+      options: --privileged
     permissions:
       contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Install version check tools
+      - name: Install version check and Flatpak tools
         run: |
+          set -euo pipefail
           pacman -Syu --needed --noconfirm \
             curl \
+            dbus \
+            desktop-file-utils \
+            flatpak \
+            flatpak-builder \
             gawk \
+            git \
             github-cli \
-            jq
+            jq \
+            ostree \
+            patchelf \
+            uv
 
-      - name: Resolve latest Pale Moon version
+      - name: Resolve latest Lemonade version
         id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
-          REDIRECT_URL="https://www.palemoon.org/download.php?mirror=us&bits=64&type=linuxgtk3"
-          EFFECTIVE_URL=$(curl -fsIL -o /dev/null -w '%{url_effective}' "$REDIRECT_URL" || true)
-          REDIRECT_VERSION=$(echo "$EFFECTIVE_URL" | grep -oE 'palemoon-[0-9]+(\.[0-9]+)+' | head -n 1 | sed 's/^palemoon-//' || true)
-          BREW_VERSION=$(curl -fsSL "https://formulae.brew.sh/api/cask/pale-moon.json" | jq -r '.version // empty' || true)
+          RELEASE_JSON=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/lemonade-sdk/lemonade/releases/latest")
 
-          LATEST_VERSION="${REDIRECT_VERSION:-$BREW_VERSION}"
-          if [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "null" ]; then
-            echo "Failed to resolve latest Pale Moon version" >&2
+          LATEST_TAG=$(jq -r '.tag_name // empty' <<< "$RELEASE_JSON")
+          LATEST_VERSION="${LATEST_TAG#v}"
+          if [ -z "$LATEST_TAG" ] || [ -z "$LATEST_VERSION" ] || [ "$LATEST_VERSION" = "null" ]; then
+            echo "Failed to resolve latest Lemonade version" >&2
             exit 1
           fi
 
-          EXPECTED_FILE="palemoon-${LATEST_VERSION}.linux-x86_64-gtk3.tar.xz"
-          if echo "$EFFECTIVE_URL" | grep -q "${EXPECTED_FILE}$"; then
-            DL="$EFFECTIVE_URL"
-          else
-            DL="https://rm-us.palemoon.org/release/${EXPECTED_FILE}"
+          EMBEDDABLE_ASSET=$(jq -r --arg v "$LATEST_VERSION" \
+            '[.assets[].name | select(. == "lemonade-embeddable-\($v)-ubuntu-x64.tar.gz")][0] // empty' \
+            <<< "$RELEASE_JSON")
+          DEB_ASSET=$(jq -r --arg v "$LATEST_VERSION" \
+            '[.assets[].name | select(startswith("lemonade-server_\($v)-") and endswith("_amd64.deb"))][0] // empty' \
+            <<< "$RELEASE_JSON")
+          if [ -z "$EMBEDDABLE_ASSET" ] || [ -z "$DEB_ASSET" ]; then
+            echo "Missing expected Linux x86_64 assets for Lemonade ${LATEST_VERSION}" >&2
+            printf 'Available assets: %s\n' "$(jq -r '[.assets[].name] | join(", ")' <<< "$RELEASE_JSON")" >&2
+            exit 1
           fi
+
+          RELEASE_DATE=$(jq -r '.published_at // empty' <<< "$RELEASE_JSON" | cut -c1-10)
+          [ -n "$RELEASE_DATE" ] || RELEASE_DATE=$(date -u +%F)
 
           {
             echo "version=${LATEST_VERSION}"
-            echo "dl=${DL}"
+            echo "tag=${LATEST_TAG}"
+            echo "release_date=${RELEASE_DATE}"
+            echo "embeddable_asset=${EMBEDDABLE_ASSET}"
+            echo "deb_asset=${DEB_ASSET}"
+            echo "embeddable_url=https://github.com/lemonade-sdk/lemonade/releases/download/${LATEST_TAG}/${EMBEDDABLE_ASSET}"
+            echo "deb_url=https://github.com/lemonade-sdk/lemonade/releases/download/${LATEST_TAG}/${DEB_ASSET}"
           } >> "$GITHUB_OUTPUT"
-          echo "Detected Pale Moon version: ${LATEST_VERSION}"
-          echo "Download URL: ${DL}"
+          echo "Detected Lemonade version: ${LATEST_VERSION} (${LATEST_TAG})"
+          echo "Embeddable asset: ${EMBEDDABLE_ASSET}"
+          echo "Debian package: ${DEB_ASSET}"
 
       - name: Check if release already exists
         id: check-release
@@ -59,116 +89,352 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+          set -euo pipefail
+          if gh release view "v${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
+             gh release view "${VERSION}" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Release v${VERSION} already exists. Skipping download and build."
+            echo "Release v${VERSION} (or ${VERSION}) already exists. Skipping download and build."
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Verify download headers
+      - name: Verify upstream asset endpoints
         id: verify
         if: steps.check-release.outputs.exists == 'false'
         env:
-          DL: ${{ steps.version.outputs.dl }}
+          EMBEDDABLE_URL: ${{ steps.version.outputs.embeddable_url }}
+          DEB_URL: ${{ steps.version.outputs.deb_url }}
         run: |
           set -euo pipefail
 
-          http_code=$(curl -fsIL -o /dev/null -w '%{http_code}' "$DL")
-          content_type=$(curl -fsIL "$DL" | gawk -v IGNORECASE=1 '/^content-type:/ {sub("\r$", "", $2); print tolower($2)}' | tail -n1)
-          dl_size=$(curl -fsIL "$DL" | gawk -v IGNORECASE=1 '/^Content-Length/ {sub("\r$", "", $2); print $2}' | tail -n1 | numfmt --to=iec | sed 's/^0*//')
+          verify_asset() {
+            local url="$1" label="$2"
+            local headers http_code content_type dl_size
+            headers=$(curl -fsIL --retry 3 "$url")
+            http_code=$(printf '%s\n' "$headers" | awk 'toupper($0) ~ /^HTTP\// {code=$2} END {print code}')
+            content_type=$(printf '%s\n' "$headers" | gawk -v IGNORECASE=1 '/^content-type:/ {sub("\r$", "", $2); print tolower($2)}' | tail -n1)
+            dl_size=$(printf '%s\n' "$headers" | gawk -v IGNORECASE=1 '/^content-length:/ {sub("\r$", "", $2); print $2}' | tail -n1 | numfmt --to=iec | sed 's/^0*//')
+            [ -n "$dl_size" ] || dl_size="unknown"
 
-          if [ "$http_code" != "200" ]; then
-            echo "Unexpected HTTP status ${http_code} for ${DL}" >&2
+            if [ "$http_code" != "200" ]; then
+              echo "Unexpected HTTP status ${http_code} for ${url}" >&2
+              exit 1
+            fi
+            case "$content_type" in
+              text/html*|"")
+                echo "Unexpected Content-Type '${content_type}' for ${url}" >&2
+                exit 1
+                ;;
+            esac
+            echo "${label}: HTTP ${http_code}, Content-Type: ${content_type}, Size: ${dl_size}"
+          }
+
+          verify_asset "$EMBEDDABLE_URL" "Embeddable server archive"
+          verify_asset "$DEB_URL" "Debian package"
+
+      - name: Export Flatpak bundle from upstream remote
+        id: flatpak-primary
+        if: steps.check-release.outputs.exists == 'false'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          OUTPUT_FILE: dist/ai.lemonade_server.Lemonade-${{ steps.version.outputs.version }}-x86_64.flatpak
+        run: |
+          set -euo pipefail
+          export VERSION OUTPUT_FILE GITHUB_OUTPUT
+          mkdir -p dist
+          echo "exported=false" >> "$GITHUB_OUTPUT"
+
+          REMOTE_URL="https://lemonade-sdk.github.io/flatpak/lemonade.flatpakrepo"
+          INDEX_URL="https://lemonade-sdk.github.io/flatpak/index"
+          REMOTE_CODE=$(curl -sL -o /dev/null -w '%{http_code}' --retry 3 "$REMOTE_URL")
+          INDEX_CODE=$(curl -sL -o /dev/null -w '%{http_code}' --retry 3 "$INDEX_URL")
+          echo "Flatpak remote ${REMOTE_URL}: HTTP ${REMOTE_CODE}"
+          echo "Flatpak index ${INDEX_URL}: HTTP ${INDEX_CODE}"
+          if [ "$REMOTE_CODE" != "200" ] || [ "$INDEX_CODE" != "200" ]; then
+            echo "Flatpak remote is unreachable; using flatpak-builder fallback."
+            exit 0
+          fi
+
+          if [ ! -s /etc/machine-id ]; then
+            if command -v systemd-machine-id-setup >/dev/null 2>&1; then
+              systemd-machine-id-setup
+            else
+              dbus-uuidgen --ensure=/etc/machine-id
+            fi
+          fi
+          export XDG_DATA_HOME="$HOME/.local/share"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-root}"
+          install -d -m 700 "$XDG_RUNTIME_DIR"
+          mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+
+          if ! dbus-run-session -- bash -euo pipefail -s <<'EOF'
+          flatpak remote-add --user --if-not-exists lemonade https://lemonade-sdk.github.io/flatpak/lemonade.flatpakrepo
+          flatpak install --user -y --noninteractive --no-deps lemonade ai.lemonade_server.Lemonade
+          INSTALLED_VERSION=$(flatpak info --user ai.lemonade_server.Lemonade | awk -F': ' '/^[[:space:]]*Version:/ {print $2; exit}')
+          echo "Installed Flatpak version: ${INSTALLED_VERSION} (wanted ${VERSION})"
+          if [ "$INSTALLED_VERSION" != "$VERSION" ]; then
+            echo "Flatpak remote version does not match ${VERSION}; using flatpak-builder fallback."
+            exit 0
+          fi
+          REPO_DIR="$HOME/.local/share/flatpak/repo"
+          mkdir -p "$(dirname "$OUTPUT_FILE")"
+          flatpak build-bundle "$REPO_DIR" "$OUTPUT_FILE" ai.lemonade_server.Lemonade stable
+          test -s "$OUTPUT_FILE"
+          echo "exported=true" >> "$GITHUB_OUTPUT"
+          EOF
+          then
+            echo "Flatpak remote install/export failed; using flatpak-builder fallback."
+            rm -f "$OUTPUT_FILE"
+            echo "exported=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build Flatpak bundle from source (fallback)
+        id: flatpak-fallback
+        if: steps.check-release.outputs.exists == 'false' && steps.flatpak-primary.outputs.exported != 'true'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          TAG: ${{ steps.version.outputs.tag }}
+          RELEASE_DATE: ${{ steps.version.outputs.release_date }}
+          OUTPUT_FILE: dist/ai.lemonade_server.Lemonade-${{ steps.version.outputs.version }}-x86_64.flatpak
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          export VERSION TAG RELEASE_DATE OUTPUT_FILE GH_TOKEN
+          mkdir -p dist
+
+          if [ ! -s /etc/machine-id ]; then
+            if command -v systemd-machine-id-setup >/dev/null 2>&1; then
+              systemd-machine-id-setup
+            else
+              dbus-uuidgen --ensure=/etc/machine-id
+            fi
+          fi
+          export XDG_DATA_HOME="$HOME/.local/share"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/runtime-root}"
+          install -d -m 700 "$XDG_RUNTIME_DIR"
+          mkdir -p "$XDG_DATA_HOME" "$XDG_CONFIG_HOME" "$XDG_CACHE_HOME"
+
+          dbus-run-session -- bash -euo pipefail -s <<'EOF'
+          UPSTREAM_COMMIT=$(curl -fsSL \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/lemonade-sdk/lemonade/commits/${TAG}" | jq -r '.sha // empty')
+          if [ -z "$UPSTREAM_COMMIT" ]; then
+            echo "Failed to resolve upstream commit for ${TAG}" >&2
             exit 1
           fi
-          case "$content_type" in
-            text/html*|"")
-              echo "Unexpected Content-Type '${content_type}' for ${DL}" >&2
-              exit 1
-              ;;
-          esac
+          echo "Upstream commit for ${TAG}: ${UPSTREAM_COMMIT}"
 
+          FLATPAK_REF="main"
+          if git ls-remote --exit-code --tags https://github.com/lemonade-sdk/flatpak.git "refs/tags/${VERSION}" >/dev/null 2>&1; then
+            FLATPAK_REF="${VERSION}"
+          elif git ls-remote --exit-code --tags https://github.com/lemonade-sdk/flatpak.git "refs/tags/v${VERSION}" >/dev/null 2>&1; then
+            FLATPAK_REF="v${VERSION}"
+          fi
+          echo "Cloning lemonade-sdk/flatpak@${FLATPAK_REF} with submodules..."
+          rm -rf flatpak-src
+          git clone --depth 1 --branch "$FLATPAK_REF" \
+            --recurse-submodules \
+            https://github.com/lemonade-sdk/flatpak.git flatpak-src
+
+          MANIFEST_DIR="$PWD/flatpak-src/ai.lemonade_server.Lemonade"
+          MANIFEST="$MANIFEST_DIR/ai.lemonade_server.Lemonade.yaml"
+          APPDATA="$MANIFEST_DIR/ai.lemonade_server.Lemonade.appdata.xml"
+          test -f "$MANIFEST"
+          test -f "$APPDATA"
+          test -f "$MANIFEST_DIR/shared-modules/libayatana-appindicator/libayatana-appindicator-gtk3.json"
+
+          python3 - "$MANIFEST" "$TAG" "$UPSTREAM_COMMIT" <<'PY'
+          import sys
+          from pathlib import Path
+
+          manifest = Path(sys.argv[1])
+          tag = sys.argv[2]
+          commit = sys.argv[3]
+          lines = manifest.read_text().splitlines(keepends=True)
+          start = next((i for i, line in enumerate(lines) if '&lemonade-source' in line), None)
+          if start is None:
+              raise SystemExit('Could not find &lemonade-source anchor in manifest')
+          base_indent = len(lines[start]) - len(lines[start].lstrip())
+          end = len(lines)
+          for i in range(start + 1, len(lines)):
+              line = lines[i]
+              if not line.strip():
+                  continue
+              indent = len(line) - len(line.lstrip())
+              if indent <= base_indent:
+                  end = i
+                  break
+          block = lines[start:end]
+          replaced_tag = replaced_commit = False
+          for i, line in enumerate(block):
+              stripped = line.lstrip()
+              indent = line[:len(line) - len(stripped)]
+              if stripped.startswith('tag:'):
+                  block[i] = f"{indent}tag: {tag}\n"
+                  replaced_tag = True
+              elif stripped.startswith('commit:'):
+                  block[i] = f"{indent}commit: {commit}\n"
+                  replaced_commit = True
+          if not (replaced_tag and replaced_commit):
+              raise SystemExit(f'Failed to update manifest (tag={replaced_tag}, commit={replaced_commit})')
+          manifest.write_text(''.join(lines[:start] + block + lines[end:]))
+          PY
+
+          python3 - "$APPDATA" "$VERSION" "$RELEASE_DATE" <<'PY'
+          import sys
+          from pathlib import Path
+
+          path = Path(sys.argv[1])
+          version = sys.argv[2]
+          date = sys.argv[3]
+          text = path.read_text()
+          if f'<release version="{version}"' not in text:
+              marker = '  <releases>\n'
+              if marker not in text:
+                  raise SystemExit('Missing <releases> section in appdata')
+              entry = (
+                  f'    <release version="{version}" date="{date}">\n'
+                  f'      <description>\n'
+                  f'        <p>Lemonade {version} Linux release.</p>\n'
+                  f'      </description>\n'
+                  f'    </release>\n'
+              )
+              text = text.replace(marker, marker + entry, 1)
+              path.write_text(text)
+          PY
+
+          LOCK_DIR="$PWD/flatpak-locks"
+          rm -rf "$LOCK_DIR"
+          mkdir -p "$LOCK_DIR"
+          curl -fsSL "https://raw.githubusercontent.com/lemonade-sdk/lemonade/${TAG}/src/app/package-lock.json" \
+            -o "$LOCK_DIR/package-lock.json"
+          curl -fsSL "https://raw.githubusercontent.com/lemonade-sdk/lemonade/${TAG}/src/app/src-tauri/Cargo.lock" \
+            -o "$LOCK_DIR/Cargo.lock"
+
+          FBT_REF=ee65dc7a798be56de8c4c1ab73411461cac020b4
+          (
+            cd "$MANIFEST_DIR"
+            uvx --from "git+https://github.com/flatpak/flatpak-builder-tools@${FBT_REF}#subdirectory=node" \
+              flatpak-node-generator npm "$LOCK_DIR/package-lock.json" -o generated-node-sources.json
+            uv run "https://raw.githubusercontent.com/flatpak/flatpak-builder-tools/${FBT_REF}/cargo/flatpak-cargo-generator.py" \
+              "$LOCK_DIR/Cargo.lock" -o generated-cargo-sources.json
+          )
+
+          flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          rm -rf flatpak-build flatpak-repo
+          flatpak-builder --force-clean --user --default-branch=stable \
+            --install-deps-from=flathub --repo="$PWD/flatpak-repo" \
+            "$PWD/flatpak-build" "$MANIFEST"
+          flatpak build-bundle "$PWD/flatpak-repo" "$OUTPUT_FILE" ai.lemonade_server.Lemonade stable
+          test -s "$OUTPUT_FILE"
+          EOF
+
+      - name: Generate Flatpak checksum
+        id: flatpak-package
+        if: steps.check-release.outputs.exists == 'false'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          PRIMARY_EXPORTED: ${{ steps.flatpak-primary.outputs.exported }}
+        run: |
+          set -euo pipefail
+          FLATPAK_ASSET="ai.lemonade_server.Lemonade-${VERSION}-x86_64.flatpak"
+          FLATPAK_FILE="dist/${FLATPAK_ASSET}"
+          test -s "$FLATPAK_FILE"
+          (cd dist && sha256sum "$FLATPAK_ASSET" > "${FLATPAK_ASSET}.sha256")
+          FLATPAK_SIZE=$(numfmt --to=iec "$(stat -c%s "$FLATPAK_FILE")")
+          if [ "$PRIMARY_EXPORTED" = "true" ]; then
+            FLATPAK_SOURCE="upstream Flatpak remote export"
+          else
+            FLATPAK_SOURCE="flatpak-builder fallback from lemonade-sdk/flatpak"
+          fi
           {
-            echo "dl_size=${dl_size}"
+            echo "flatpak_size=${FLATPAK_SIZE}"
+            echo "flatpak_source=${FLATPAK_SOURCE}"
           } >> "$GITHUB_OUTPUT"
-          echo "HTTP ${http_code}, Content-Type: ${content_type}, Size: ${dl_size}"
+          cat "dist/${FLATPAK_ASSET}.sha256"
 
       - name: Set up AnyLinux packaging environment
         if: steps.check-release.outputs.exists == 'false'
         uses: pkgforge-dev/anylinux-setup-action@v7
 
-      - name: Install Pale Moon build dependencies
+      - name: Install Lemonade AppImage dependencies
         if: steps.check-release.outputs.exists == 'false'
         run: |
           set -euo pipefail
-
           pacman -Syu --needed --noconfirm \
-            alsa-lib \
-            dbus \
-            libice \
-            libsm \
-            libx11 \
-            libxcb \
-            libxcomposite \
-            libxcursor \
-            libxdamage \
-            libxext \
-            libxfixes \
-            libxi \
-            libxinerama \
-            libxkbcommon \
-            libxkbcommon-x11 \
-            libxrender \
-            libxt \
-            libxtst
+            brotli \
+            libdrm \
+            openssl \
+            zstd
 
-          # Install debloated runtime packages last (gtk3-mini, glycin-mini,
-          # mesa-nano, etc.) so quick-sharun does not bundle libgallium+LLVM.
+          # Install debloated runtime packages last (mesa-nano, etc.) so
+          # quick-sharun does not bundle libgallium+LLVM.
           get-debloated-pkgs --add-common --prefer-nano
 
-      - name: Build Pale Moon AnyLinux AppImage and tarball
-        id: package
+      - name: Build Lemonade AnyLinux AppImage
+        id: appimage
         if: steps.check-release.outputs.exists == 'false'
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          DL: ${{ steps.version.outputs.dl }}
+          EMBEDDABLE_URL: ${{ steps.version.outputs.embeddable_url }}
+          DEB_URL: ${{ steps.version.outputs.deb_url }}
         run: |
           set -euo pipefail
+          mkdir -p dist
+          WORK="$PWD/.appimage-work"
+          rm -rf "$WORK" ./AppDir
+          mkdir -p "$WORK"
 
-          ARCHIVE="palemoon-${VERSION}.linux-x86_64-gtk3.tar.xz"
-          curl -fL --retry 3 -o "$ARCHIVE" "$DL"
+          curl -fL --retry 3 -o "$WORK/embeddable.tar.gz" "$EMBEDDABLE_URL"
+          curl -fL --retry 3 -o "$WORK/lemonade-server.deb" "$DEB_URL"
 
-          rm -rf ./palemoon /opt/palemoon ./AppDir ./dist
-          tar -xJf "$ARCHIVE"
-          test -x ./palemoon/palemoon
+          mkdir -p "$WORK/embeddable" "$WORK/deb"
+          tar -xzf "$WORK/embeddable.tar.gz" -C "$WORK/embeddable"
+          EMBED_DIR="$WORK/embeddable/lemonade-embeddable-${VERSION}-ubuntu-x64"
+          test -x "$EMBED_DIR/lemond"
+          test -x "$EMBED_DIR/lemonade"
 
-          # Stage the complete Pale Moon tree in both /opt/palemoon (for
-          # dependency deployment) and AppDir/bin (so Palemoon's dlopen()
-          # finds libxul.so, sibling .so files, and browser resources next to
-          # the executable at runtime).
-          mkdir -p /opt/palemoon
-          cp -a ./palemoon/. /opt/palemoon/
-          mkdir -p AppDir/bin
-          cp -a ./palemoon/. AppDir/bin/
+          DEB_FILE="$WORK/lemonade-server.deb"
+          (
+            cd "$WORK/deb"
+            ar x "$DEB_FILE"
+            DATA_MEMBER=$(ls data.tar.* | head -n1)
+            test -n "$DATA_MEMBER"
+            tar -xf "$DATA_MEMBER" -C "$WORK/deb"
+          )
+          test -d "$WORK/deb/usr/share/lemonade-server/resources/web-app"
 
-          if [ -f ./palemoon/browser/chrome/icons/default/default128.png ]; then
-            cp ./palemoon/browser/chrome/icons/default/default128.png ./palemoon.png
-          else
-            cp ./assets/logo44.png ./palemoon.png
+          LEMOND_VERSION=$("$EMBED_DIR/lemond" --version | awk '{print $NF}')
+          LEMONADE_VERSION=$("$EMBED_DIR/lemonade" --version | awk '{print $NF}')
+          if [ "$LEMOND_VERSION" != "$VERSION" ] || [ "$LEMONADE_VERSION" != "$VERSION" ]; then
+            echo "Upstream binary version mismatch: lemond=${LEMOND_VERSION}, lemonade=${LEMONADE_VERSION}, expected=${VERSION}" >&2
+            exit 1
           fi
 
-          cat > palemoon.desktop <<'EOF'
+          mkdir -p "$WORK/opt/lemonade"
+          cp "$EMBED_DIR/lemond" "$EMBED_DIR/lemonade" "$EMBED_DIR/LICENSE" "$WORK/opt/lemonade/"
+          cp -a "$EMBED_DIR/resources" "$WORK/opt/lemonade/resources"
+          # The Debian package ships the full server web UI and documentation
+          # resources that the small embeddable tarball omits.
+          cp -a "$WORK/deb/usr/share/lemonade-server/resources/." "$WORK/opt/lemonade/resources/"
+
+          cp assets/logo44.png "$WORK/lemonade.png"
+          cat > "$WORK/lemonade.desktop" <<'EOF'
           [Desktop Entry]
-          Name=Pale Moon
-          Comment=Browse the Web
-          Exec=palemoon %u
-          Icon=palemoon
+          Name=Lemonade
+          Comment=Local AI server and web app for LLMs, images, and speech
+          Exec=lemond
+          Icon=lemonade
           Type=Application
-          Categories=Network;WebBrowser;
-          Terminal=false
-          StartupWMClass=PaleMoon
-          MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+          Categories=Development;Utility;Network;
+          Terminal=true
+          StartupNotify=false
+          StartupWMClass=lemonade
           EOF
 
           curl -fsSL \
@@ -178,118 +444,90 @@ jobs:
 
           export APPDIR="$PWD/AppDir"
           export DEPLOY_OPENGL=1
-          export DEPLOY_PULSE=1
+          export DEPLOY_VULKAN=1
           export OUTPATH="$PWD/dist"
-          export OUTNAME="PaleMoon-${VERSION}-x86_64.AppImage"
-          export ICON="$PWD/palemoon.png"
-          export DESKTOP="$PWD/palemoon.desktop"
-          export MAIN_BIN=palemoon
+          export OUTNAME="Lemonade-${VERSION}-x86_64.AppImage"
+          export ICON="$WORK/lemonade.png"
+          export DESKTOP="$WORK/lemonade.desktop"
+          export MAIN_BIN=lemond
 
-          # Only deploy the GTK3 runtime. The bundled gtk2/libmozgtk.so is an
-          # optional legacy plugin that requires GTK2, which is not available
-          # in the Arch build environment and is not needed for GTK3 builds.
-          LD_LIBRARY_PATH=/opt/palemoon ./quick-sharun \
-            /opt/palemoon/palemoon \
-            /opt/palemoon/palemoon-bin \
-            /opt/palemoon/plugin-container \
-            /opt/palemoon/updater \
-            /opt/palemoon/*.so
+          ./quick-sharun \
+            "$WORK/opt/lemonade/lemond" \
+            "$WORK/opt/lemonade/lemonade"
 
-          # Verify the runtime-critical sibling libraries and resources are
-          # present both next to Palemoon (dlopen lookup) and in AppDir/lib.
-          for lib in ./palemoon/*.so; do
-            name="${lib##*/}"
-            test -f "AppDir/bin/${name}" || {
-              echo "Missing AppDir/bin/${name}" >&2
-              exit 1
-            }
-            find AppDir/lib -name "${name}" -print -quit | grep -q . || {
-              echo "Missing ${name} in AppDir/lib" >&2
-              exit 1
-            }
-          done
+          test -x "AppDir/bin/lemond"
+          test -x "AppDir/bin/lemonade"
+          # Stage resources next to the executables so lemond finds the web
+          # UI and JSON catalogs relative to /proc/self/exe.
+          cp -a "$WORK/opt/lemonade/resources" "AppDir/bin/resources"
+          install -Dm644 "$WORK/opt/lemonade/LICENSE" "AppDir/share/licenses/lemonade/LICENSE"
+          test -f "AppDir/bin/resources/web-app/index.html"
+          test -f "AppDir/bin/resources/server_models.json"
 
-          for required in libxul.so liblgpllibs.so libmozsqlite3.so libmozgtk.so palemoon.res; do
-            test -f "AppDir/bin/${required}" || {
-              echo "Missing AppDir/bin/${required}" >&2
-              exit 1
-            }
-          done
-
-          if find ./palemoon -name 'omni.ja' -print -quit | grep -q .; then
-            find AppDir -name 'omni.ja' -print -quit | grep -q . || {
-              echo "Missing omni.ja in AppDir" >&2
-              exit 1
-            }
-          fi
-
-          # Avoid embedding guessed zsync update info for a .zsync asset this
-          # release does not publish; Gear Lever uses the wildcard URL instead.
           env -u GITHUB_REPOSITORY ./quick-sharun --make-appimage
 
-          APPIMAGE="dist/PaleMoon-${VERSION}-x86_64.AppImage"
+          APPIMAGE="dist/Lemonade-${VERSION}-x86_64.AppImage"
           test -f "$APPIMAGE"
           chmod +x "$APPIMAGE"
 
           APPIMAGE_EXTRACT_AND_RUN=1 \
-          APPIMAGE_TARGET_DIR="$PWD/_test-app" \
+          APPIMAGE_TARGET_DIR="$PWD/.appimage-test" \
             ./quick-sharun --simple-test "$APPIMAGE"
-          rm -rf ./_test-app
+          rm -rf .appimage-test
 
-          (cd dist && sha256sum "PaleMoon-${VERSION}-x86_64.AppImage" > "PaleMoon-${VERSION}-x86_64.AppImage.sha256")
-
-          GZ_FILE="palemoon-${VERSION}.linux-x86_64-gtk3.tar.gz"
-          xz -dc "$ARCHIVE" | gzip -9 > "dist/${GZ_FILE}"
-          gzip -t "dist/${GZ_FILE}"
-          (cd dist && sha256sum "$GZ_FILE" > "${GZ_FILE}.sha256")
+          (cd dist && sha256sum "Lemonade-${VERSION}-x86_64.AppImage" > "Lemonade-${VERSION}-x86_64.AppImage.sha256")
 
           APPIMAGE_SIZE=$(numfmt --to=iec "$(stat -c%s "$APPIMAGE")")
-          GZ_SIZE=$(numfmt --to=iec "$(stat -c%s "dist/${GZ_FILE}")")
           {
             echo "appimage_size=${APPIMAGE_SIZE}"
-            echo "gz_size=${GZ_SIZE}"
           } >> "$GITHUB_OUTPUT"
-          cat "dist/PaleMoon-${VERSION}-x86_64.AppImage.sha256"
-          cat "dist/${GZ_FILE}.sha256"
+          cat "dist/Lemonade-${VERSION}-x86_64.AppImage.sha256"
 
       - name: Create GitHub Release
         if: steps.check-release.outputs.exists == 'false'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
-          APPIMAGE_SIZE: ${{ steps.package.outputs.appimage_size }}
-          GZ_SIZE: ${{ steps.package.outputs.gz_size }}
+          FLATPAK_SIZE: ${{ steps.flatpak-package.outputs.flatpak_size }}
+          FLATPAK_SOURCE: ${{ steps.flatpak-package.outputs.flatpak_source }}
+          APPIMAGE_SIZE: ${{ steps.appimage.outputs.appimage_size }}
         run: |
-          ASSET="PaleMoon-${VERSION}-x86_64.AppImage"
-          GZ_FILE="palemoon-${VERSION}.linux-x86_64-gtk3.tar.gz"
+          FLATPAK_ASSET="ai.lemonade_server.Lemonade-${VERSION}-x86_64.flatpak"
+          APPIMAGE_ASSET="Lemonade-${VERSION}-x86_64.AppImage"
           gh release create "v${VERSION}" \
-            "dist/${ASSET}" \
-            "dist/${ASSET}.sha256" \
-            "dist/${GZ_FILE}" \
-            "dist/${GZ_FILE}.sha256" \
+            "dist/${FLATPAK_ASSET}" \
+            "dist/${FLATPAK_ASSET}.sha256" \
+            "dist/${APPIMAGE_ASSET}" \
+            "dist/${APPIMAGE_ASSET}.sha256" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "Pale Moon ${VERSION}" \
+            --title "Lemonade ${VERSION}" \
             --notes "$(cat <<EOF
-          Automated release of Pale Moon ${VERSION} for Linux (x86_64, GTK3) as an AnyLinux AppImage and converted GTK3 tarball.
+          Automated release of **Lemonade ${VERSION}** for Linux (\`x86_64\`), publishing the primary Flatpak bundle and a secondary AnyLinux AppImage.
 
           ## Downloads
-          - **AnyLinux AppImage**: \`${ASSET}\` (${APPIMAGE_SIZE})
-          - **AppImage checksum**: \`${ASSET}.sha256\`
-          - **Converted GTK3 tarball**: \`${GZ_FILE}\` (${GZ_SIZE})
-          - **Tarball checksum**: \`${GZ_FILE}.sha256\`
+          - **Flatpak bundle (primary)**: \`${FLATPAK_ASSET}\` (${FLATPAK_SIZE}, ${FLATPAK_SOURCE})
+          - **Flatpak checksum**: \`${FLATPAK_ASSET}.sha256\`
+          - **AnyLinux AppImage (secondary)**: \`${APPIMAGE_ASSET}\` (${APPIMAGE_SIZE})
+          - **AppImage checksum**: \`${APPIMAGE_ASSET}.sha256\`
 
-          The AppImage is built with [quick-sharun](https://github.com/pkgforge-dev/Anylinux-AppImages) and the zero-dependency uruntime runtime. The tarball is the upstream \`.tar.xz\` archive repacked as \`.tar.gz\`.
+          Install the Flatpak bundle:
+          \`\`\`bash
+          flatpak install --user ./${FLATPAK_ASSET}
+          flatpak run ai.lemonade_server.Lemonade
+          \`\`\`
 
-          Upstream release information: https://palemoon.org
+          The AppImage packages Lemonade's local server (\`lemond\`), CLI (\`lemonade\`), and web UI with [quick-sharun](https://github.com/pkgforge-dev/Anylinux-AppImages) using \`sharun\` + \`uruntime\`. It has no \`libfuse2\` or host \`glibc\` dependency.
+
+          Upstream release information: https://lemonade-server.ai
 
           Verify the downloads:
           \`\`\`bash
-          sha256sum -c ${ASSET}.sha256
-          sha256sum -c ${GZ_FILE}.sha256
+          sha256sum -c ${FLATPAK_ASSET}.sha256
+          sha256sum -c ${APPIMAGE_ASSET}.sha256
           \`\`\`
 
           Configure Gear Lever updates with:
-          \`https://github.com/${GITHUB_REPOSITORY}/releases/download/*/PaleMoon-*-x86_64.AppImage\`
+          \`https://github.com/${GITHUB_REPOSITORY}/releases/download/*/Lemonade-*-x86_64.AppImage\`
           EOF
           )"
 
