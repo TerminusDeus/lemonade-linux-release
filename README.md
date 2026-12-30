@@ -135,5 +135,5 @@ This launches the full desktop GUI and starts the local `lemond` server on `http
 - The AppImage is `x86_64` only; ARM64 and 32-bit builds are not supported.
 
 ## 📅 Release Status
-- **⏳ Last Released On**: 2026-12-29 09:57:04 UTC
-- **🔄 Last Run**: 2026-12-30 18:56:47 UTC
+- **⏳ Last Released On**: 2026-12-30 19:53:24 UTC
+- **🔄 Last Run**: 2026-12-30 19:53:24 UTC
