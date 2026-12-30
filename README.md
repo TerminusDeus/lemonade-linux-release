@@ -23,15 +23,15 @@ GitHub Action to track the latest **Lemonade** (`https://lemonade-server.ai`) Li
 Lemonade on Linux:
 - ❌ Does not publish standalone `.flatpak` bundles or AppImage assets on its GitHub releases
 - ❌ Its Flatpak remote (`https://lemonade-sdk.github.io/flatpak/lemonade.flatpakrepo`) can lag behind the latest upstream GitHub release
-- ✅ Publishes Linux `x86_64` embeddable server builds and Debian packages for every release
+- ✅ Publishes Flatpak build definitions and Linux `x86_64` source for every release
 
 This action solves that by:
 - Resolving the latest version from `https://api.github.com/repos/lemonade-sdk/lemonade/releases/latest` and stripping the leading `v`
 - Checking both `gh release view "v<VERSION>"` and `gh release view "<VERSION>"` first so an existing release is never rebuilt
-- Validating the upstream Linux `x86_64` asset endpoints before downloading
+- Validating the upstream source archive and lockfile endpoints before building
 - Checking the upstream Flatpak remote and index endpoints, then exporting a `.flatpak` bundle from the remote when it already serves the requested version
 - Automatically falling back to `flatpak-builder` from `lemonade-sdk/flatpak` sources when the remote is unreachable or stale, updating the manifest to the latest upstream tag/commit and regenerating the offline Node/Cargo source manifests
-- Building a secondary **AnyLinux AppImage** with `quick-sharun` (`DEPLOY_OPENGL=1`, `DEPLOY_VULKAN=1`) from the upstream embeddable server and full web-app resources
+- Building a secondary **AnyLinux AppImage** of the full Lemonade desktop application (Tauri/WebKitGTK GUI, tray, local server, and CLI) from the matching Flatpak payload with `quick-sharun` (`DEPLOY_OPENGL=1`, `DEPLOY_VULKAN=1`)
 - Generating SHA256 checksums and publishing both artifacts with human-readable sizes in a GitHub Release
 
 ## Available Downloads
@@ -84,7 +84,7 @@ flatpak install --user lemonade ai.lemonade_server.Lemonade
 
 ### AnyLinux AppImage (secondary)
 
-The secondary AppImage packages Lemonade's local server (`lemond`), CLI (`lemonade`), and full web UI.
+The secondary AppImage packages the full Lemonade desktop application — the AI Model Manager GUI (`lemonade-app`, Tauri/WebKitGTK), system tray (`lemonade-tray`), local `lemond` server, and `lemonade` CLI — built from the matching Flatpak payload. It provides the same GUI, GPU/NPU acceleration, and model management features as the Flatpak.
 
 #### Install with `bin`
 
@@ -120,13 +120,17 @@ chmod +x Lemonade-<VERSION>-x86_64.AppImage
 ./Lemonade-<VERSION>-x86_64.AppImage
 ```
 
-This starts `lemond` on `http://127.0.0.1:13305`; open that URL in a browser to use the Lemonade web UI. Pass `--help` to see server options.
+This launches the full desktop GUI and starts the local `lemond` server on `http://127.0.0.1:13305`. You can also invoke bundled CLI tools directly:
+
+```bash
+./Lemonade-<VERSION>-x86_64.AppImage lemonade --version
+```
 
 ## Linux Runtime Notes
 
 - The Flatpak bundle is exported from the upstream `ai.lemonade_server.Lemonade` app (or built from `lemonade-sdk/flatpak` sources when the remote is stale).
-- The AppImage is built with [`quick-sharun`](https://github.com/pkgforge-dev/Anylinux-AppImages) and uses `sharun` + the zero-dependency **`uruntime`** runtime, so it has **zero `libfuse2` or host `glibc` dependencies**.
-- Required runtime libraries (including OpenGL/Mesa and Vulkan support) are bundled in the AppImage.
+- The AppImage is built from the matching Flatpak desktop payload with [`quick-sharun`](https://github.com/pkgforge-dev/Anylinux-AppImages) and uses `sharun` + the zero-dependency **`uruntime`** runtime, so it has **zero `libfuse2` or host `glibc` dependencies**.
+- Required runtime libraries (including WebKitGTK, GTK, GStreamer, OpenGL/Mesa, and Vulkan support) are bundled in the AppImage.
 - `uruntime` supports both FUSE mounting and an extract-and-run fallback, so the AppImage works even in environments without FUSE.
 - The AppImage is `x86_64` only; ARM64 and 32-bit builds are not supported.
 

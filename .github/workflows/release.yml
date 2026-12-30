@@ -31,10 +31,19 @@ jobs:
             gawk \
             git \
             github-cli \
+            gst-plugins-good \
+            hyphen-en \
             jq \
+            libayatana-appindicator \
+            libnotify \
+            libwebsockets \
+            mbedtls \
             ostree \
             patchelf \
-            uv
+            uv \
+            webkit2gtk-4.1 \
+            xorg-server-xvfb \
+            xorg-xwininfo
 
       - name: Resolve latest Lemonade version
         id: version
@@ -55,18 +64,6 @@ jobs:
             exit 1
           fi
 
-          EMBEDDABLE_ASSET=$(jq -r --arg v "$LATEST_VERSION" \
-            '[.assets[].name | select(. == "lemonade-embeddable-\($v)-ubuntu-x64.tar.gz")][0] // empty' \
-            <<< "$RELEASE_JSON")
-          DEB_ASSET=$(jq -r --arg v "$LATEST_VERSION" \
-            '[.assets[].name | select(startswith("lemonade-server_\($v)-") and endswith("_amd64.deb"))][0] // empty' \
-            <<< "$RELEASE_JSON")
-          if [ -z "$EMBEDDABLE_ASSET" ] || [ -z "$DEB_ASSET" ]; then
-            echo "Missing expected Linux x86_64 assets for Lemonade ${LATEST_VERSION}" >&2
-            printf 'Available assets: %s\n' "$(jq -r '[.assets[].name] | join(", ")' <<< "$RELEASE_JSON")" >&2
-            exit 1
-          fi
-
           RELEASE_DATE=$(jq -r '.published_at // empty' <<< "$RELEASE_JSON" | cut -c1-10)
           [ -n "$RELEASE_DATE" ] || RELEASE_DATE=$(date -u +%F)
 
@@ -74,14 +71,8 @@ jobs:
             echo "version=${LATEST_VERSION}"
             echo "tag=${LATEST_TAG}"
             echo "release_date=${RELEASE_DATE}"
-            echo "embeddable_asset=${EMBEDDABLE_ASSET}"
-            echo "deb_asset=${DEB_ASSET}"
-            echo "embeddable_url=https://github.com/lemonade-sdk/lemonade/releases/download/${LATEST_TAG}/${EMBEDDABLE_ASSET}"
-            echo "deb_url=https://github.com/lemonade-sdk/lemonade/releases/download/${LATEST_TAG}/${DEB_ASSET}"
           } >> "$GITHUB_OUTPUT"
           echo "Detected Lemonade version: ${LATEST_VERSION} (${LATEST_TAG})"
-          echo "Embeddable asset: ${EMBEDDABLE_ASSET}"
-          echo "Debian package: ${DEB_ASSET}"
 
       - name: Check if release already exists
         id: check-release
@@ -98,39 +89,40 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Verify upstream asset endpoints
+      - name: Verify upstream source archive endpoint
         id: verify
         if: steps.check-release.outputs.exists == 'false'
         env:
-          EMBEDDABLE_URL: ${{ steps.version.outputs.embeddable_url }}
-          DEB_URL: ${{ steps.version.outputs.deb_url }}
+          TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
 
-          verify_asset() {
-            local url="$1" label="$2"
-            local headers http_code content_type dl_size
-            headers=$(curl -fsIL --retry 3 "$url")
-            http_code=$(printf '%s\n' "$headers" | awk 'toupper($0) ~ /^HTTP\// {code=$2} END {print code}')
-            content_type=$(printf '%s\n' "$headers" | gawk -v IGNORECASE=1 '/^content-type:/ {sub("\r$", "", $2); print tolower($2)}' | tail -n1)
-            dl_size=$(printf '%s\n' "$headers" | gawk -v IGNORECASE=1 '/^content-length:/ {sub("\r$", "", $2); print $2}' | tail -n1 | numfmt --to=iec | sed 's/^0*//')
-            [ -n "$dl_size" ] || dl_size="unknown"
+          SOURCE_URL="https://github.com/lemonade-sdk/lemonade/archive/refs/tags/${TAG}.tar.gz"
+          HEADERS=$(curl -fsIL --retry 3 "$SOURCE_URL")
+          HTTP_CODE=$(printf '%s\n' "$HEADERS" | awk 'toupper($0) ~ /^HTTP\// {code=$2} END {print code}')
+          CONTENT_TYPE=$(printf '%s\n' "$HEADERS" | gawk -v IGNORECASE=1 '/^content-type:/ {sub("\r$", "", $2); print tolower($2)}' | tail -n1)
 
-            if [ "$http_code" != "200" ]; then
-              echo "Unexpected HTTP status ${http_code} for ${url}" >&2
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "Unexpected HTTP status ${HTTP_CODE} for ${SOURCE_URL}" >&2
+            exit 1
+          fi
+          case "$CONTENT_TYPE" in
+            text/html*|"")
+              echo "Unexpected Content-Type '${CONTENT_TYPE}' for ${SOURCE_URL}" >&2
+              exit 1
+              ;;
+          esac
+          echo "Upstream source archive: HTTP ${HTTP_CODE}, Content-Type: ${CONTENT_TYPE}"
+
+          for path in src/app/package-lock.json src/app/src-tauri/Cargo.lock; do
+            code=$(curl -sL -o /dev/null -w '%{http_code}' --retry 3 \
+              "https://raw.githubusercontent.com/lemonade-sdk/lemonade/${TAG}/${path}")
+            if [ "$code" != "200" ]; then
+              echo "Unexpected HTTP status ${code} for upstream ${path} at ${TAG}" >&2
               exit 1
             fi
-            case "$content_type" in
-              text/html*|"")
-                echo "Unexpected Content-Type '${content_type}' for ${url}" >&2
-                exit 1
-                ;;
-            esac
-            echo "${label}: HTTP ${http_code}, Content-Type: ${content_type}, Size: ${dl_size}"
-          }
-
-          verify_asset "$EMBEDDABLE_URL" "Embeddable server archive"
-          verify_asset "$DEB_URL" "Debian package"
+            echo "Upstream ${path}: HTTP ${code}"
+          done
 
       - name: Export Flatpak bundle from upstream remote
         id: flatpak-primary
@@ -182,6 +174,16 @@ jobs:
           mkdir -p "$(dirname "$OUTPUT_FILE")"
           flatpak build-bundle "$REPO_DIR" "$OUTPUT_FILE" ai.lemonade_server.Lemonade stable
           test -s "$OUTPUT_FILE"
+
+          PAYLOAD_SRC="$HOME/.local/share/flatpak/app/ai.lemonade_server.Lemonade/current/active/files"
+          if [ ! -d "$PAYLOAD_SRC" ]; then
+            PAYLOAD_SRC="$HOME/.local/share/flatpak/app/ai.lemonade_server.Lemonade/x86_64/stable/active/files"
+          fi
+          test -d "$PAYLOAD_SRC"
+          rm -rf "$PWD/.flatpak-payload"
+          cp -a "$PAYLOAD_SRC" "$PWD/.flatpak-payload"
+          test -x "$PWD/.flatpak-payload/bin/lemond"
+          test -x "$PWD/.flatpak-payload/bin/lemonade-app"
           echo "exported=true" >> "$GITHUB_OUTPUT"
           EOF
           then
@@ -332,6 +334,12 @@ jobs:
             "$PWD/flatpak-build" "$MANIFEST"
           flatpak build-bundle "$PWD/flatpak-repo" "$OUTPUT_FILE" ai.lemonade_server.Lemonade stable
           test -s "$OUTPUT_FILE"
+
+          test -d "$PWD/flatpak-build/files"
+          rm -rf "$PWD/.flatpak-payload"
+          cp -a "$PWD/flatpak-build/files" "$PWD/.flatpak-payload"
+          test -x "$PWD/.flatpak-payload/bin/lemond"
+          test -x "$PWD/.flatpak-payload/bin/lemonade-app"
           EOF
 
       - name: Generate Flatpak checksum
@@ -376,66 +384,55 @@ jobs:
           # quick-sharun does not bundle libgallium+LLVM.
           get-debloated-pkgs --add-common --prefer-nano
 
-      - name: Build Lemonade AnyLinux AppImage
+      - name: Build Lemonade AnyLinux GUI AppImage
         id: appimage
         if: steps.check-release.outputs.exists == 'false'
         env:
           VERSION: ${{ steps.version.outputs.version }}
-          EMBEDDABLE_URL: ${{ steps.version.outputs.embeddable_url }}
-          DEB_URL: ${{ steps.version.outputs.deb_url }}
         run: |
           set -euo pipefail
+          export VERSION
           mkdir -p dist
           WORK="$PWD/.appimage-work"
           rm -rf "$WORK" ./AppDir
           mkdir -p "$WORK"
 
-          curl -fL --retry 3 -o "$WORK/embeddable.tar.gz" "$EMBEDDABLE_URL"
-          curl -fL --retry 3 -o "$WORK/lemonade-server.deb" "$DEB_URL"
+          test -d "$PWD/.flatpak-payload"
+          cp -a "$PWD/.flatpak-payload" "$WORK/payload"
+          PAYLOAD="$WORK/payload"
 
-          mkdir -p "$WORK/embeddable" "$WORK/deb"
-          tar -xzf "$WORK/embeddable.tar.gz" -C "$WORK/embeddable"
-          EMBED_DIR="$WORK/embeddable/lemonade-embeddable-${VERSION}-ubuntu-x64"
-          test -x "$EMBED_DIR/lemond"
-          test -x "$EMBED_DIR/lemonade"
+          for bin in lemond lemonade lemonade-tray lemonade-app; do
+            test -x "$PAYLOAD/bin/$bin"
+          done
+          test -d "$PAYLOAD/share/lemonade-server/resources"
+          test -f "$PAYLOAD/share/lemonade-server/resources/static/index.html"
+          test -f "$PAYLOAD/share/applications/ai.lemonade_server.Lemonade.desktop"
 
-          DEB_FILE="$WORK/lemonade-server.deb"
-          (
-            cd "$WORK/deb"
-            ar x "$DEB_FILE"
-            DATA_MEMBER=$(ls data.tar.* | head -n1)
-            test -n "$DATA_MEMBER"
-            tar -xf "$DATA_MEMBER" -C "$WORK/deb"
-          )
-          test -d "$WORK/deb/usr/share/lemonade-server/resources/web-app"
-
-          LEMOND_VERSION=$("$EMBED_DIR/lemond" --version | awk '{print $NF}')
-          LEMONADE_VERSION=$("$EMBED_DIR/lemonade" --version | awk '{print $NF}')
+          LEMOND_VERSION=$("$PAYLOAD/bin/lemond" --version | awk '{print $NF}')
+          LEMONADE_VERSION=$("$PAYLOAD/bin/lemonade" --version | awk '{print $NF}')
           if [ "$LEMOND_VERSION" != "$VERSION" ] || [ "$LEMONADE_VERSION" != "$VERSION" ]; then
-            echo "Upstream binary version mismatch: lemond=${LEMOND_VERSION}, lemonade=${LEMONADE_VERSION}, expected=${VERSION}" >&2
+            echo "Flatpak payload version mismatch: lemond=${LEMOND_VERSION}, lemonade=${LEMONADE_VERSION}, expected=${VERSION}" >&2
             exit 1
           fi
 
-          mkdir -p "$WORK/opt/lemonade"
-          cp "$EMBED_DIR/lemond" "$EMBED_DIR/lemonade" "$EMBED_DIR/LICENSE" "$WORK/opt/lemonade/"
-          cp -a "$EMBED_DIR/resources" "$WORK/opt/lemonade/resources"
-          # The Debian package ships the full server web UI and documentation
-          # resources that the small embeddable tarball omits.
-          cp -a "$WORK/deb/usr/share/lemonade-server/resources/." "$WORK/opt/lemonade/resources/"
+          cp assets/lemonade-supervisor.sh "$WORK/lemonade-supervisor"
+          chmod +x "$WORK/lemonade-supervisor"
+          sh -n "$WORK/lemonade-supervisor"
 
-          cp assets/logo44.png "$WORK/lemonade.png"
-          cat > "$WORK/lemonade.desktop" <<'EOF'
-          [Desktop Entry]
-          Name=Lemonade
-          Comment=Local AI server and web app for LLMs, images, and speech
-          Exec=lemond
-          Icon=lemonade
-          Type=Application
-          Categories=Development;Utility;Network;
-          Terminal=true
-          StartupNotify=false
-          StartupWMClass=lemonade
-          EOF
+          PAYLOAD_DESKTOP="$PAYLOAD/share/applications/ai.lemonade_server.Lemonade.desktop"
+          sed \
+            -e 's|^Exec=.*|Exec=lemonade-supervisor %u|' \
+            -e 's|^Icon=.*|Icon=lemonade|' \
+            "$PAYLOAD_DESKTOP" > "$WORK/lemonade.desktop"
+          if ! grep -q '^StartupWMClass=' "$WORK/lemonade.desktop"; then
+            echo 'StartupWMClass=lemonade-app' >> "$WORK/lemonade.desktop"
+          fi
+
+          ICON_SRC="$PAYLOAD/share/icons/hicolor/128x128/apps/ai.lemonade_server.Lemonade.png"
+          if [ ! -f "$ICON_SRC" ]; then
+            ICON_SRC="assets/logo44.png"
+          fi
+          cp "$ICON_SRC" "$WORK/lemonade.png"
 
           curl -fsSL \
             "https://raw.githubusercontent.com/pkgforge-dev/Anylinux-AppImages/main/useful-tools/quick-sharun.sh" \
@@ -449,20 +446,64 @@ jobs:
           export OUTNAME="Lemonade-${VERSION}-x86_64.AppImage"
           export ICON="$WORK/lemonade.png"
           export DESKTOP="$WORK/lemonade.desktop"
-          export MAIN_BIN=lemond
+          export MAIN_BIN=lemonade-supervisor
 
           ./quick-sharun \
-            "$WORK/opt/lemonade/lemond" \
-            "$WORK/opt/lemonade/lemonade"
+            "$WORK/lemonade-supervisor" \
+            "$PAYLOAD/bin/lemond" \
+            "$PAYLOAD/bin/lemonade" \
+            "$PAYLOAD/bin/lemonade-tray" \
+            "$PAYLOAD/bin/lemonade-app" \
+            "$(command -v curl)" \
+            "$(command -v flock)"
 
+          test -x "AppDir/bin/lemonade-supervisor"
+          test -x "AppDir/bin/lemonade-app"
+          test -x "AppDir/bin/lemonade-tray"
           test -x "AppDir/bin/lemond"
           test -x "AppDir/bin/lemonade"
-          # Stage resources next to the executables so lemond finds the web
-          # UI and JSON catalogs relative to /proc/self/exe.
-          cp -a "$WORK/opt/lemonade/resources" "AppDir/bin/resources"
-          install -Dm644 "$WORK/opt/lemonade/LICENSE" "AppDir/share/licenses/lemonade/LICENSE"
-          test -f "AppDir/bin/resources/web-app/index.html"
+
+          # Stage server resources, shared data, icons and Flatpak extensions
+          # using the paths lemond/lemonade-tray expect inside the AppDir.
+          install -d "AppDir/share/lemonade-server"
+          cp -a "$PAYLOAD/share/lemonade-server/resources" "AppDir/share/lemonade-server/resources"
+          if [ -d "$PAYLOAD/share/lemonade" ]; then
+            cp -a "$PAYLOAD/share/lemonade" "AppDir/share/lemonade"
+          fi
+          if [ -d "$PAYLOAD/share/icons" ]; then
+            install -d "AppDir/share/icons"
+            cp -a "$PAYLOAD/share/icons/." "AppDir/share/icons/"
+          fi
+          install -Dm644 "$WORK/lemonade.png" "AppDir/share/icons/hicolor/128x128/apps/lemonade.png"
+          if [ -d "$PAYLOAD/share/licenses/ai.lemonade_server.Lemonade" ]; then
+            install -d "AppDir/share/licenses"
+            cp -a "$PAYLOAD/share/licenses/ai.lemonade_server.Lemonade" "AppDir/share/licenses/ai.lemonade_server.Lemonade"
+          fi
+          if [ -d "$PAYLOAD/share/libdrm" ]; then
+            install -d "AppDir/share/libdrm"
+            cp -a "$PAYLOAD/share/libdrm/." "AppDir/share/libdrm/"
+          fi
+          if [ -d "$PAYLOAD/extensions" ]; then
+            cp -a "$PAYLOAD/extensions" "AppDir/extensions"
+          fi
+          mkdir -p "AppDir/extensions/backends"
+
+          ln -sfn ../share/lemonade-server/resources "AppDir/bin/resources"
+          ln -sfn ../../share/lemonade-server/resources "AppDir/shared/bin/resources"
+
+          # Runtime environment for the WebKitGTK GUI and tray integration.
+          if [ -f "AppDir/.env" ]; then
+            sed -i -E '/^(WEBKIT_DISABLE_DMABUF_RENDERER|WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS|LEMONADE_DISABLE_SYSTEMD_JOURNAL|XDG_DATA_DIRS)=/d' "AppDir/.env"
+          fi
+          cat >> "AppDir/.env" <<'EOF'
+          WEBKIT_DISABLE_DMABUF_RENDERER=1
+          WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1
+          LEMONADE_DISABLE_SYSTEMD_JOURNAL=1
+          XDG_DATA_DIRS=${SHARUN_DIR}/share:/usr/local/share:/usr/share
+          EOF
+
           test -f "AppDir/bin/resources/server_models.json"
+          test -f "AppDir/shared/bin/resources/server_models.json"
 
           env -u GITHUB_REPOSITORY ./quick-sharun --make-appimage
 
@@ -470,10 +511,98 @@ jobs:
           test -f "$APPIMAGE"
           chmod +x "$APPIMAGE"
 
-          APPIMAGE_EXTRACT_AND_RUN=1 \
-          APPIMAGE_TARGET_DIR="$PWD/.appimage-test" \
-            ./quick-sharun --simple-test "$APPIMAGE"
-          rm -rf .appimage-test
+          # Headless smoke test: verify the server becomes healthy, the Tauri
+          # GUI window and WebKit renderer start, and no libraries are missing.
+          if [ ! -s /etc/machine-id ]; then
+            if command -v systemd-machine-id-setup >/dev/null 2>&1; then
+              systemd-machine-id-setup
+            else
+              dbus-uuidgen --ensure=/etc/machine-id
+            fi
+          fi
+          export APPIMAGE_PATH="$PWD/$APPIMAGE"
+          export SMOKE_BASE="$WORK/smoke"
+          rm -rf "$SMOKE_BASE"
+          mkdir -p "$SMOKE_BASE/home" "$SMOKE_BASE/run"
+          chmod 700 "$SMOKE_BASE/run"
+          dbus-run-session -- xvfb-run -a --server-args="-screen 0 1440x900x24" bash -euo pipefail -s <<'SMOKE'
+          export HOME="$SMOKE_BASE/home"
+          export XDG_RUNTIME_DIR="$SMOKE_BASE/run"
+          export XDG_CACHE_HOME="$HOME/.cache"
+          export XDG_CONFIG_HOME="$HOME/.config"
+          export APPIMAGE_EXTRACT_AND_RUN=1
+          export APPIMAGE_TARGET_DIR="$SMOKE_BASE/extract"
+          export LEMONADE_PORT=13405
+          export LEMONADE_DATA_DIR="$HOME/lemonade"
+          LOG="$SMOKE_BASE/app.log"
+          "$APPIMAGE_PATH" >"$LOG" 2>&1 &
+          APP_PID=$!
+          cleanup() {
+            curl -sf --max-time 3 -X POST "http://127.0.0.1:${LEMONADE_PORT}/internal/shutdown" >/dev/null 2>&1 || true
+            kill "$APP_PID" 2>/dev/null || true
+            sleep 1
+            pkill -f "$APPIMAGE_TARGET_DIR" 2>/dev/null || true
+            pkill -x lemonade-app 2>/dev/null || true
+            pkill -x lemonade-tray 2>/dev/null || true
+            pkill -x lemond 2>/dev/null || true
+            wait "$APP_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          HEALTH_URL="http://127.0.0.1:${LEMONADE_PORT}/api/v1/health"
+          healthy=0
+          for _ in $(seq 1 60); do
+            if curl -sf --max-time 1 "$HEALTH_URL" >"$SMOKE_BASE/health.json" 2>/dev/null; then
+              healthy=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$healthy" != 1 ]; then
+            echo "AppImage smoke test failed: Lemonade server did not become healthy" >&2
+            tail -100 "$LOG" >&2 || true
+            exit 1
+          fi
+          HEALTH_VERSION=$(jq -r '.version // empty' "$SMOKE_BASE/health.json")
+          if [ "$HEALTH_VERSION" != "$VERSION" ]; then
+            echo "AppImage smoke test failed: health version '${HEALTH_VERSION}' != '${VERSION}'" >&2
+            exit 1
+          fi
+          echo "Health response: $(cat "$SMOKE_BASE/health.json")"
+
+          window_ok=0
+          for _ in $(seq 1 30); do
+            if ps -eo stat=,comm= | awk '$2 == "lemonade-app" && $1 !~ /^Z/ {found=1} END {exit !found}' && \
+               ps -eo stat=,comm= | awk '$2 ~ /^WebKitWebProces/ && $1 !~ /^Z/ {found=1} END {exit !found}'; then
+              xwininfo -root -tree > "$SMOKE_BASE/windows.txt" 2>&1 || true
+              if grep -q "Lemonade App" "$SMOKE_BASE/windows.txt"; then
+                window_ok=1
+                break
+              fi
+            fi
+            sleep 0.5
+          done
+          if [ "$window_ok" != 1 ]; then
+            echo "AppImage smoke test failed: Lemonade GUI window/WebKit renderer not ready" >&2
+            cat "$SMOKE_BASE/windows.txt" >&2 2>/dev/null || true
+            ps -ef >&2 || true
+            cat "$LOG" >&2 || true
+            exit 1
+          fi
+          if ! kill -0 "$APP_PID" 2>/dev/null; then
+            echo "AppImage smoke test failed: supervisor exited early" >&2
+            cat "$LOG" >&2 || true
+            exit 1
+          fi
+          if grep -qE 'error while loading shared libraries|symbol lookup error' "$LOG"; then
+            echo "AppImage smoke test failed: missing shared library or symbol" >&2
+            cat "$LOG" >&2 || true
+            exit 1
+          fi
+          echo "GUI AppImage smoke test passed."
+          SMOKE
+
+          rm -rf "$SMOKE_BASE"
 
           (cd dist && sha256sum "Lemonade-${VERSION}-x86_64.AppImage" > "Lemonade-${VERSION}-x86_64.AppImage.sha256")
 
@@ -516,7 +645,13 @@ jobs:
           flatpak run ai.lemonade_server.Lemonade
           \`\`\`
 
-          The AppImage packages Lemonade's local server (\`lemond\`), CLI (\`lemonade\`), and web UI with [quick-sharun](https://github.com/pkgforge-dev/Anylinux-AppImages) using \`sharun\` + \`uruntime\`. It has no \`libfuse2\` or host \`glibc\` dependency.
+          The AppImage packages the full Lemonade desktop GUI (\`lemonade-app\` with AI Model Manager, local LLMs, and GPU/NPU acceleration), system tray (\`lemonade-tray\`), local server (\`lemond\`), and CLI (\`lemonade\`) from the matching Flatpak payload with [quick-sharun](https://github.com/pkgforge-dev/Anylinux-AppImages) using \`sharun\` + \`uruntime\`. It has no \`libfuse2\` or host \`glibc\` dependency.
+
+          Run the AppImage:
+          \`\`\`bash
+          chmod +x ${APPIMAGE_ASSET}
+          ./${APPIMAGE_ASSET}
+          \`\`\`
 
           Upstream release information: https://lemonade-server.ai
 
